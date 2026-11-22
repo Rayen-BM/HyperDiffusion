@@ -32,6 +32,27 @@ There are three main folders there:
 - **Point Clouds (2048)** has the set of 2048 points sampled from meshes to be used for metric calculation and baseline training.  
 
 ## Get Started
+
+### Semantic chair training
+
+The `semantic-decomposition` branch expects this checkout at `HyperDiffusion/`
+inside [Semantic Decomposition for HyperDiffusion](https://github.com/Rayen-BM/Semantic-Decomposition-for-HyperDiffusion).
+The chair model imports `src.models` from that parent checkout. The top-500
+configuration reads the exported parameters from the parent's `HD_chairs_top500/`
+directory. Supply the matching split lists under `data/partnet_chairs_top500/`
+and the reference point clouds under `data/partnet_chairs_top500_2048_pc/`
+in this checkout.
+
+Run from the `HyperDiffusion/` directory with the HyperDiffusion dependencies
+installed and a CUDA device that supports bfloat16.
+
+```bash
+python main.py --config-name=train_chair_local
+python benchmark_chair_training.py --help
+```
+
+### Upstream setup
+
 We have a .yaml file that you can create a conda environment from. Simply run,
 
 ```commandline
@@ -83,9 +104,9 @@ python main.py --config-name=train_plane
 ```commandline
 python main.py --config-name=train_car
 ```
-(_MLP weights coming soon_) chair category:
+For the semantic chair setup described above:
 ```commandline
-python main.py --config-name=train_chair
+python main.py --config-name=train_chair_local
 ```
 (_MLP weights coming soon_) 4D animals category:
 ```commandline

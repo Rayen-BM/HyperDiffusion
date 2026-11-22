@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from importlib.util import find_spec
 from typing import Any, List, Optional, Union
 
 import numpy as np
@@ -19,10 +20,11 @@ from torch import Tensor
 from torch.autograd import Function
 from torch.nn import Module
 from torchmetrics.metric import Metric
-from torchmetrics.utilities import rank_zero_info, rank_zero_warn
+from pytorch_lightning.utilities.rank_zero import rank_zero_info, rank_zero_warn
 from torchmetrics.utilities.data import dim_zero_cat
-from torchmetrics.utilities.imports import (_SCIPY_AVAILABLE,
-                                            _TORCH_FIDELITY_AVAILABLE)
+
+_SCIPY_AVAILABLE = find_spec("scipy") is not None
+_TORCH_FIDELITY_AVAILABLE = find_spec("torch_fidelity") is not None
 
 if _TORCH_FIDELITY_AVAILABLE:
     from torch_fidelity.feature_extractor_inceptionv3 import \
@@ -69,8 +71,8 @@ class MatrixSquareRoot(Function):
     def forward(ctx: Any, input_data: Tensor) -> Tensor:
         # TODO: update whenever pytorch gets an matrix square root function
         # Issue: https://github.com/pytorch/pytorch/issues/9983
-        m = input_data.detach().cpu().numpy().astype(np.float_)
-        scipy_res, _ = scipy.linalg.sqrtm(m, disp=False)
+        m = input_data.detach().cpu().numpy().astype(np.float64)
+        scipy_res = scipy.linalg.sqrtm(m)
         sqrtm = torch.from_numpy(scipy_res.real).to(input_data)
         ctx.save_for_backward(sqrtm)
         return sqrtm
@@ -80,8 +82,8 @@ class MatrixSquareRoot(Function):
         grad_input = None
         if ctx.needs_input_grad[0]:
             (sqrtm,) = ctx.saved_tensors
-            sqrtm = sqrtm.data.cpu().numpy().astype(np.float_)
-            gm = grad_output.data.cpu().numpy().astype(np.float_)
+            sqrtm = sqrtm.data.cpu().numpy().astype(np.float64)
+            gm = grad_output.data.cpu().numpy().astype(np.float64)
 
             # Given a positive semi-definite matrix X,
             # since X = X^{1/2}X^{1/2}, we can compute the gradient of the
@@ -220,7 +222,7 @@ class FrechetInceptionDistance(Metric):
         rank_zero_warn(
             "Metric `FrechetInceptionDistance` will save all extracted features in buffer."
             " For large datasets this may lead to large memory footprint.",
-            UserWarning,
+            category=UserWarning,
         )
 
         if isinstance(feature, int):

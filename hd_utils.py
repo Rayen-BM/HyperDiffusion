@@ -1,18 +1,19 @@
+import sys
 from math import ceil
+from pathlib import Path
 
 import numpy as np
 import pyrender
 import torch
 import trimesh
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mlp_models import MLP, MLP3D
-from Pointnet_Pointnet2_pytorch.log.classification.pointnet2_ssg_wo_normals import \
-    pointnet2_cls_ssg
+from Pointnet_Pointnet2_pytorch.log.classification.pointnet2_ssg_wo_normals import (
+    pointnet2_cls_ssg,
+)
+from src.models import OccupancyField
 from torchmetrics_fid import FrechetInceptionDistance
-
-# Using edited 2D-FID code of torch_metrics
-fid = FrechetInceptionDistance(reset_real_features=True)
-
 
 def calculate_fid_3d(
     sample_pcs,
@@ -20,9 +21,17 @@ def calculate_fid_3d(
     wandb_logger,
     path="Pointnet_Pointnet2_pytorch/log/classification/pointnet2_ssg_wo_normals/checkpoints/best_model.pth",
 ):
+    fid = FrechetInceptionDistance(feature=torch.nn.Identity(), reset_real_features=True)
     batch_size = 10
     point_net = pointnet2_cls_ssg.get_model(40, normal_channel=False)
-    checkpoint = torch.load(path)
+    # The bundled checkpoint stores two NumPy float64 accuracy values alongside the model.
+    legacy_numpy_types = [
+        (np._core.multiarray.scalar, "numpy.core.multiarray.scalar"),
+        np.dtype,
+        type(np.dtype(np.float64)),
+    ]
+    with torch.serialization.safe_globals(legacy_numpy_types):
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     point_net.load_state_dict(checkpoint["model_state_dict"])
     point_net.eval().to(sample_pcs.device)
     count = len(sample_pcs)
@@ -57,37 +66,67 @@ class Config:
         return Config.config[param] if param in Config.config else None
 
 
-def state_dict_to_weights(state_dict):
-    weights = []
-    for weight in state_dict:
-        weights.append(state_dict[weight].flatten())
-    weights = torch.hstack(weights)
-    return weights
+def state_dict_to_weights(state_dict, layout):
+    expected = {name for name, _ in layout}
+    if set(state_dict) != expected:
+        raise ValueError(
+            f"Parameter keys differ: missing={expected - set(state_dict)}, "
+            f"extra={set(state_dict) - expected}"
+        )
+    pieces = []
+    for name, shape in layout:
+        value = state_dict[name]
+        if tuple(value.shape) != shape:
+            raise ValueError(
+                f"{name}: expected {shape}, got {tuple(value.shape)}"
+            )
+        pieces.append(value.detach().cpu().reshape(-1))
+    return torch.cat(pieces).float()
 
 
 def get_mlp(mlp_kwargs):
-    if "model_type" in mlp_kwargs:
-        if mlp_kwargs.model_type == "mlp_3d":
-            mlp = MLP3D(**mlp_kwargs)
-    else:
-        mlp = MLP(**mlp_kwargs)
-    return mlp
+    if mlp_kwargs.get("variant") == "shared_sparse":
+        return OccupancyField(
+            variant="shared_sparse",
+            width=mlp_kwargs.get("width", 128),
+            frequencies=mlp_kwargs.get("frequencies", 4),
+            backbone_depth=mlp_kwargs.get("backbone_depth", 1),
+            num_parts=mlp_kwargs.get("num_parts", 3),
+            composition=mlp_kwargs.get("composition", "max"),
+            agg=mlp_kwargs.get("agg"),
+        )
+
+    if mlp_kwargs.get("model_type") == "mlp_3d":
+        return MLP3D(**mlp_kwargs)
+
+    return MLP(**mlp_kwargs)
+
+
+def parameter_layout(mlp_kwargs):
+    model = get_mlp(mlp_kwargs)
+    return [
+        (name, tuple(parameter.shape))
+        for name, parameter in model.named_parameters()
+    ]
 
 
 def generate_mlp_from_weights(weights, mlp_kwargs):
-    mlp = get_mlp(mlp_kwargs)
-    state_dict = mlp.state_dict()
-    weight_names = list(state_dict.keys())
-    for layer in weight_names:
-        val = state_dict[layer]
-        num_params = np.product(list(val.shape))
-        w = weights[:num_params]
-        w = w.view(*val.shape)
-        state_dict[layer] = w
-        weights = weights[num_params:]
-    assert len(weights) == 0, f"len(weights) = {len(weights)}"
-    mlp.load_state_dict(state_dict)
-    return mlp
+    model = get_mlp(mlp_kwargs)
+    weights = weights.detach().reshape(-1)
+    expected = sum(parameter.numel() for parameter in model.parameters())
+    if weights.numel() != expected:
+        raise ValueError(
+            f"Expected {expected} weights, got {weights.numel()}"
+        )
+    offset = 0
+    with torch.no_grad():
+        for parameter in model.parameters():
+            count = parameter.numel()
+            parameter.copy_(
+                weights[offset:offset + count].reshape(parameter.shape)
+            )
+            offset += count
+    return model
 
 
 def render_meshes(meshes):

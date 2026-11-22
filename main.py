@@ -1,11 +1,12 @@
 import os
 
+# Select the headless renderer before importing modules that load OpenGL.
+os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
+
 from dataset import VoxelDataset, WeightDataset
 from hd_utils import Config, get_mlp
 from hyperdiffusion import HyperDiffusion
 
-# Using it to make pyrender work on clusters
-os.environ["PYOPENGL_PLATFORM"] = "egl"
 import sys
 from datetime import datetime
 from os.path import join
@@ -14,9 +15,9 @@ import hydra
 import numpy as np
 import pytorch_lightning as pl
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from pytorch_lightning.callbacks import ModelCheckpoint
-from pytorch_lightning.loggers import WandbLogger
+from pytorch_lightning.loggers import TensorBoardLogger, WandbLogger
 from torch.utils.data import DataLoader, random_split
 
 import ldm.ldm.modules.diffusionmodules.openaimodel
@@ -52,6 +53,18 @@ def main(cfg: DictConfig):
     wandb_logger = WandbLogger()
     wandb_logger.log_text("config", ["config"], [[str(config)]])
     print("wandb", wandb.run.name, wandb.run.id)
+    run_name = f"{datetime.now():%Y-%m-%d_%H-%M-%S}-{wandb.run.id}"
+    loggers = [wandb_logger]
+    if cfg.get("tensorboard", False):
+        tensorboard_logger = TensorBoardLogger(
+            save_dir=cfg.tensorboard_log_dir,
+            name="tensorboard",
+            version=run_name,
+            default_hp_metric=False,
+        )
+        tensorboard_logger.experiment.add_text("config", OmegaConf.to_yaml(cfg, resolve=True))
+        loggers.append(tensorboard_logger)
+        print("TensorBoard logs:", tensorboard_logger.log_dir)
 
     train_dt = val_dt = test_dt = None
 
@@ -61,13 +74,11 @@ def main(cfg: DictConfig):
     # Initialize Transformer for HyperDiffusion
     if "hyper" in method:
         mlp = get_mlp(mlp_kwargs)
-        state_dict = mlp.state_dict()
         layers = []
         layer_names = []
-        for l in state_dict:
-            shape = state_dict[l].shape
-            layers.append(np.prod(shape))
-            layer_names.append(l)
+        for name, parameter in mlp.named_parameters():
+            layers.append(parameter.numel())
+            layer_names.append(name)
         model = Transformer(
             layers, layer_names, **Config.config["transformer_config"]["params"]
         ).cuda()
@@ -200,11 +211,11 @@ def main(cfg: DictConfig):
     )
 
     print(
-        "Train dataset length: {} Val dataset length: {} Test dataset length".format(
+        "Train dataset length: {} Val dataset length: {} Test dataset length: {}".format(
             len(train_dt), len(val_dt), len(test_dt)
         )
     )
-    input_data = next(iter(train_dl))[0]
+    input_data = next(iter(DataLoader(train_dt, batch_size=cfg.batch_size)))[0]
     print(
         "Input data shape, min, max:",
         input_data.shape,
@@ -224,7 +235,7 @@ def main(cfg: DictConfig):
     checkpoint_path = join(
         config["tensorboard_log_dir"],
         "lightning_checkpoints",
-        f"{str(datetime.now()).replace(':', '-') + '-' + wandb.run.name + '-' + wandb.run.id}",
+        run_name,
     )
     best_acc_checkpoint = ModelCheckpoint(
         save_top_k=1,
@@ -249,12 +260,15 @@ def main(cfg: DictConfig):
     )
 
     lr_monitor = pl.callbacks.LearningRateMonitor(logging_interval="epoch")
+    gpu_count = torch.cuda.device_count()
     trainer = pl.Trainer(
         accelerator="gpu",
-        devices=torch.cuda.device_count(),
+        devices=gpu_count,
+        precision=cfg.get("precision", 32),
         max_epochs=Config.get("epochs"),
-        strategy="ddp",
-        logger=wandb_logger,
+        strategy="ddp" if gpu_count > 1 else "auto",
+        logger=loggers,
+        log_every_n_steps=cfg.get("log_every_n_steps", 50),
         default_root_dir=checkpoint_path,
         callbacks=[
             best_acc_checkpoint,
@@ -263,6 +277,7 @@ def main(cfg: DictConfig):
             lr_monitor,
         ],
         check_val_every_n_epoch=Config.get("val_fid_calculation_period"),
+        limit_train_batches=cfg.get("limit_train_batches", 1.0),
         num_sanity_val_steps=0,
         accumulate_grad_batches=cfg.accumulate_grad_batches,
     )
@@ -272,11 +287,12 @@ def main(cfg: DictConfig):
         trainer.fit(diffuser, train_dl, val_dl, ckpt_path=model_resume_path)
 
     # best_model_save_path is the path to saved best model
-    trainer.test(
-        diffuser,
-        test_dl,
-        ckpt_path=best_model_save_path if Config.get("mode") == "test" else None,
-    )
+    if Config.get("mode") == "test" or cfg.get("test_after_training", True):
+        trainer.test(
+            diffuser,
+            test_dl,
+            ckpt_path=best_model_save_path if Config.get("mode") == "test" else None,
+        )
     wandb_logger.finalize("Success")
 
 

@@ -1,12 +1,16 @@
 import copy
 import os
+from io import BytesIO
+from pathlib import Path
 
 import numpy as np
 import pytorch_lightning as pl
 import torch
 import trimesh
-from pytorch_lightning.utilities.types import EPOCH_OUTPUT
+from PIL import Image
+from pytorch_lightning.loggers import TensorBoardLogger, WandbLogger
 from scipy.spatial.transform import Rotation
+from tensorboard.compat.proto.summary_pb2 import Summary
 from tqdm import tqdm
 
 import wandb
@@ -66,7 +70,8 @@ class HyperDiffusion(pl.LightningModule):
         return self.model(x_t, t), e
 
     def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(self.parameters(), lr=Config.get("lr"))
+        optimizer_options = {"fused": True} if self.cfg.get("fused_adamw", False) else {}
+        optimizer = torch.optim.AdamW(self.parameters(), lr=Config.get("lr"), **optimizer_options)
         if self.cfg.scheduler:
             scheduler = torch.optim.lr_scheduler.StepLR(
                 optimizer, step_size=self.cfg.scheduler_step, gamma=0.9
@@ -88,6 +93,38 @@ class HyperDiffusion(pl.LightningModule):
         vert = 2 * vert - 1
         vox_grid.vertices = vert
         return vox_grid
+
+    def log_preview(self, tag, data, kind="images", *, fps=12):
+        if not self.trainer.is_global_zero or len(data) == 0:
+            return
+        step = self.global_step
+        for logger in self.loggers:
+            if isinstance(logger, TensorBoardLogger):
+                writer = logger.experiment
+                if kind == "images":
+                    writer.add_images(tag, np.stack(data), step, dataformats="NHWC")
+                elif kind == "points":
+                    writer.add_mesh(tag, torch.as_tensor(data, dtype=torch.float32)[None],
+                                    global_step=step)
+                elif kind == "video":
+                    frames = [Image.fromarray(frame) for frame in data]
+                    buffer = BytesIO()
+                    frames[0].save(buffer, format="GIF", save_all=True, append_images=frames[1:],
+                                   duration=round(1000 / fps), loop=0)
+                    image = Summary.Image(height=frames[0].height, width=frames[0].width,
+                                          colorspace=3, encoded_image_string=buffer.getvalue())
+                    writer.file_writer.add_summary(
+                        Summary(value=[Summary.Value(tag=tag, image=image)]), step
+                    )
+            elif isinstance(logger, WandbLogger) and not self.cfg.get("disable_wandb", False):
+                key = tag.rsplit("/", 1)[-1]
+                if kind == "images":
+                    logger.log_image(key, list(data), step=step)
+                elif kind == "points":
+                    logger.experiment.log({key: wandb.Object3D(data)})
+                elif kind == "video":
+                    video = np.stack(data).transpose(0, 3, 1, 2)
+                    logger.experiment.log({key: wandb.Video(video, fps=fps)})
 
     def training_step(self, train_batch, batch_idx):
         # Extract input_data (either voxel or weight) which is the first element of the tuple
@@ -128,29 +165,22 @@ class HyperDiffusion(pl.LightningModule):
                     )
                     img, _ = render_mesh(vox_grid_mesh)
                     out_imgs.append(img)
-                self.logger.experiment.log(
-                    {
-                        f"first_voxel_move": wandb.Video(
-                            np.transpose(np.array(out_imgs), axes=(0, 3, 1, 2)), fps=12
-                        )
-                    }
-                )
+                self.log_preview("train/first_voxel_move", out_imgs, "video")
             else:
                 grid = np.array(input_data[0, 0].cpu())
                 vox_grid_mesh = self.grid_to_mesh(grid)
                 img, _ = render_mesh(vox_grid_mesh)
-                self.logger.log_image("first_voxel", [img])
+                self.log_preview("train/first_voxel", [img])
 
         # Output statistics every 100 step
         if self.trainer.global_step % 100 == 0:
             print(input_data.shape)
-            print(
-                "Orig weights[0].stats",
-                input_data.min().item(),
-                input_data.max().item(),
-                input_data.mean().item(),
-                input_data.std().item(),
-            )
+            stats = {
+                "min": input_data.min(), "max": input_data.max(),
+                "mean": input_data.mean(), "std": input_data.std(),
+            }
+            print("Orig weights[0].stats", *(value.item() for value in stats.values()))
+            self.log_dict({f"input_weights/{key}": value for key, value in stats.items()})
 
         # Sample a diffusion timestep
         t = (
@@ -170,6 +200,7 @@ class HyperDiffusion(pl.LightningModule):
         )
         loss_mse = loss_terms["loss"].mean()
         self.log("train_loss", loss_mse)
+        self.log("epoch_loss", loss_mse, on_step=False, on_epoch=True)
 
         loss = loss_mse
         return loss
@@ -187,13 +218,11 @@ class HyperDiffusion(pl.LightningModule):
         for metric_name in metrics:
             self.log("val/" + metric_name, metrics[metric_name])
 
-    def training_epoch_end(self, outputs: EPOCH_OUTPUT) -> None:
-        epoch_loss = sum(output["loss"] for output in outputs) / len(outputs)
-        self.log("epoch_loss", epoch_loss)
-
+    def on_train_epoch_end(self) -> None:
         # Handle 3D/4D sample generation
         if self.method == "hyper_3d":
-            if self.current_epoch % 10 == 0:
+            render_interval = self.cfg.get("render_every_n_epochs", 10)
+            if render_interval and (self.current_epoch + 1) % render_interval == 0:
                 x_0s = (
                     self.diff.ddim_sample_loop(self.model, (4, *self.image_size[1:]))
                     .cpu()
@@ -221,16 +250,10 @@ class HyperDiffusion(pl.LightningModule):
                             img, _ = render_mesh(mesh)
 
                             out_imgs.append(img)
-                        self.logger.experiment.log(
-                            {
-                                f"generated_renders_{i}": wandb.Video(
-                                    np.transpose(np.array(out_imgs), axes=(0, 3, 1, 2)),
-                                    fps=12,
-                                )
-                            }
-                        )
+                        self.log_preview(f"train/generated_renders_{i}", out_imgs, "video")
                 else:
-                    meshes, sdfs = self.generate_meshes(x_0s, None, res=512)
+                    resolution = self.cfg.get("render_resolution", 512)
+                    meshes, sdfs = self.generate_meshes(x_0s, None, res=resolution)
                     for mesh in meshes:
                         mesh.vertices *= 2
                     print(
@@ -240,10 +263,8 @@ class HyperDiffusion(pl.LightningModule):
                         sdfs.mean().item(),
                         sdfs.std().item(),
                     )
-                    out_imgs = render_meshes(meshes)
-                    self.logger.log_image(
-                        "generated_renders", out_imgs, step=self.current_epoch
-                    )
+                    out_imgs = render_meshes([mesh for mesh in meshes if len(mesh.faces)])
+                    self.log_preview("train/generated_renders", out_imgs)
         # Handle Voxel baseline sample generation
         elif self.method == "raw_3d":
             if self.current_epoch % 5 == 0:
@@ -273,23 +294,14 @@ class HyperDiffusion(pl.LightningModule):
                             )
                             img, _ = render_mesh(vox_grid_mesh)
                             out_imgs.append(img)
-                        self.logger.experiment.log(
-                            {
-                                f"generated_render_videos_{i}": wandb.Video(
-                                    np.transpose(np.array(out_imgs), axes=(0, 3, 1, 2)),
-                                    fps=12,
-                                )
-                            }
-                        )
+                        self.log_preview(f"train/generated_render_videos_{i}", out_imgs, "video")
                 else:
                     imgs = []
                     for vox_grid in x_0s:
                         vox_grid_mesh = self.grid_to_mesh(vox_grid[0])
                         img, _ = render_mesh(vox_grid_mesh)
                         imgs.append(img)
-                    self.logger.log_image(
-                        "generated_renders", imgs, step=self.current_epoch
-                    )
+                    self.log_preview("train/generated_renders", imgs)
 
     def generate_meshes(self, x_0s, folder_name="meshes", info="0", res=64, level=0):
         x_0s = x_0s.view(len(x_0s), -1)
@@ -519,7 +531,7 @@ class HyperDiffusion(pl.LightningModule):
                 pc = (pc - shift) / scale
             pcs.append(pc)
         r = Rotation.from_euler("x", 90, degrees=True)
-        self.logger.experiment.log({"3d_gt": wandb.Object3D(r.apply(np.array(pcs[0])))})
+        self.log_preview(f"samples/{split_type}/3d_gt", r.apply(np.array(pcs[0])), "points")
         ref_pcs = torch.stack(pcs)
 
         # We are generating slightly more than ref_pcs
@@ -572,13 +584,14 @@ class HyperDiffusion(pl.LightningModule):
 
         print("Running marching cubes")
         sample_batch = []
+        shared_sparse = self.mlp_kwargs.get("variant") == "shared_sparse"
         for x_0s in tqdm(sample_x_0s):
             if "hyper" in self.cfg.method:
                 mesh, _ = self.generate_meshes(
                     x_0s.unsqueeze(0) / self.cfg.normalization_factor,
                     None,
                     res=356 if split_type == "test" else 256,
-                    level=1.386 if split_type == "test" else 0,
+                    level=1.386 if split_type == "test" and not shared_sparse else 0,
                 )
                 mesh = mesh[0]
             else:
@@ -597,7 +610,7 @@ class HyperDiffusion(pl.LightningModule):
                 mesh = vox_mesh
             if len(mesh.vertices) > 0:
                 pc = torch.tensor(mesh.sample(n_points))
-                if not self.cfg.mlp_config.params.move and "hyper" in self.cfg.method:
+                if "hyper" in self.cfg.method and not self.mlp_kwargs.move and not shared_sparse:
                     pc = pc * 2
                 pc = pc.float()
                 if split_type == "test":
@@ -607,7 +620,7 @@ class HyperDiffusion(pl.LightningModule):
                     pc = (pc - shift) / scale
             else:
                 print("Empty mesh")
-                if split_type in ["val", "train"]:
+                if split_type in ["val", "train"] or shared_sparse:
                     pc = torch.zeros_like(ref_pcs[0])
                 else:
                     continue
@@ -621,20 +634,15 @@ class HyperDiffusion(pl.LightningModule):
         assert len(sample_pcs) == len(ref_pcs)
         torch.save(sample_pcs, f"{orig_meshes_dir}/samples.pth")
 
-        self.logger.experiment.log(
-            {"3d_gen": wandb.Object3D(r.apply(np.array(sample_pcs[0])))}
-        )
+        self.log_preview(f"samples/{split_type}/3d_gen", r.apply(np.array(sample_pcs[0])), "points")
         print("Starting metric computation for", split_type)
 
-        fid = calculate_fid_3d(
-            sample_pcs.to(self.device), ref_pcs.to(self.device), self.logger
-        )
-        metrics = compute_all_metrics(
-            sample_pcs.to(self.device),
-            ref_pcs.to(self.device),
-            16 if split_type == "test" else 16,
-            self.logger,
-        )
+        # FP32 preserves small distances in PointNet's neighborhood search and in Chamfer.
+        with torch.autocast(device_type=self.device.type, enabled=False):
+            generated = sample_pcs.to(device=self.device, dtype=torch.float32)
+            reference = ref_pcs.to(device=self.device, dtype=torch.float32)
+            fid = calculate_fid_3d(generated, reference, self.logger)
+            metrics = compute_all_metrics(generated, reference, 16, self.logger)
         metrics["fid"] = fid.item()
 
         print("Completed metric computation for", split_type)
@@ -684,14 +692,7 @@ class HyperDiffusion(pl.LightningModule):
                         )
                         img, _ = render_mesh(vox_grid_mesh)
                         out_imgs.append(img)
-                    self.logger.experiment.log(
-                        {
-                            f"generated_render_videos_{i}": wandb.Video(
-                                np.transpose(np.array(out_imgs), axes=(0, 3, 1, 2)),
-                                fps=12,
-                            )
-                        }
-                    )
+                    self.log_preview(f"test/generated_render_videos_{i}", out_imgs, "video")
             else:
                 imgs = []
                 for vox_grid in x_0s:
@@ -700,9 +701,7 @@ class HyperDiffusion(pl.LightningModule):
                     vox_grid_mesh.export(f"gen_meshes/{wandb.run.name}/{len(imgs)}.obj")
                     img, _ = render_mesh(vox_grid_mesh)
                     imgs.append(img)
-                self.logger.log_image(
-                    "generated_renders", imgs, step=self.current_epoch
-                )
+                self.log_preview("test/generated_renders", imgs)
             return
         # If it's HyperDiffusion, let's calculate some statistics on training dataset
         elif self.method == "hyper_3d":
@@ -766,26 +765,32 @@ class HyperDiffusion(pl.LightningModule):
                         # trimesh.smoothing.filter_laplacian(mesh, iterations=5)
                         img, _ = render_mesh(mesh)
                         out_imgs.append(img)
-                    self.logger.experiment.log(
-                        {
-                            "generated_renders": wandb.Video(
-                                np.transpose(np.array(out_imgs), axes=(0, 3, 1, 2)),
-                                fps=12,
-                            )
-                        }
-                    )
+                    self.log_preview(f"test/generated_renders_{sample_i}", out_imgs, "video")
                 return
             # Handle 3D generation
             else:
                 out_imgs = []
-                os.makedirs(f"gen_meshes/{wandb.run.name}")
-                for x_0 in tqdm(x_0s):
-                    mesh, _ = self.generate_meshes(x_0.unsqueeze(0), None, res=700)
+                output_dir = Path("gen_meshes") / wandb.run.name
+                output_dir.mkdir(parents=True)
+                shared_sparse = self.mlp_kwargs.get("variant") == "shared_sparse"
+                for sample_i, x_0 in enumerate(tqdm(x_0s)):
+                    mesh_id = sample_i if shared_sparse else len(out_imgs)
+                    stem = output_dir / f"mesh_{mesh_id}"
+                    if shared_sparse:
+                        field = generate_mlp_from_weights(x_0, self.mlp_kwargs)
+                        torch.save(
+                            {"config": dict(self.mlp_kwargs),
+                             "part_names": ["chair_back", "chair_base", "chair_seat"],
+                             "model_state_dict": field.state_dict()},
+                            stem.with_suffix(".pth"),
+                        )
+                    resolution = self.cfg.get("render_resolution", 700)
+                    mesh, _ = self.generate_meshes(x_0.unsqueeze(0), None, res=resolution)
                     mesh = mesh[0]
                     if len(mesh.vertices) == 0:
                         continue
                     mesh.vertices *= 2
-                    mesh.export(f"gen_meshes/{wandb.run.name}/mesh_{len(out_imgs)}.obj")
+                    mesh.export(stem.with_suffix(".obj"))
 
                     # Scaling the chairs down so that they fit in the camera
                     if self.cfg.dataset == "03001627":
@@ -801,9 +806,5 @@ class HyperDiffusion(pl.LightningModule):
                     out_imgs.append(img)
                     out_pc_imgs.append(pc_img)
 
-            self.logger.log_image(
-                "generated_renders", out_imgs, step=self.current_epoch
-            )
-            self.logger.log_image(
-                "generated_renders_pc", out_pc_imgs, step=self.current_epoch
-            )
+            self.log_preview("test/generated_renders", out_imgs)
+            self.log_preview("test/generated_renders_pc", out_pc_imgs)

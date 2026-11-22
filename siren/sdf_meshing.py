@@ -164,8 +164,8 @@ def create_mesh(
     # transform first 3 columns
     # to be the x, y, z index
     samples[:, 2] = overall_index % N
-    samples[:, 1] = (overall_index.long() / N) % N
-    samples[:, 0] = ((overall_index.long() / N) / N) % N
+    samples[:, 1] = (overall_index // N) % N
+    samples[:, 0] = overall_index // (N * N)
 
     # transform first 3 columns
     # to be the x, y, z coordinate
@@ -243,7 +243,7 @@ def convert_sdf_samples_to_ply(
         np.zeros(0),
     )
     try:
-        verts, faces, normals, values = skimage.measure.marching_cubes_lewiner(
+        verts, faces, normals, values = skimage.measure.marching_cubes(
             numpy_3d_sdf_tensor, level=level, spacing=[voxel_size] * 3
         )
     except Exception as e:

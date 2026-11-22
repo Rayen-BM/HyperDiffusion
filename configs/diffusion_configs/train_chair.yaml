@@ -2,7 +2,7 @@ method: hyper_3d
 calculate_metric_on_test: True
 dedup: False
 test_sample_mult: 1.1
-filter_bad: True
+filter_bad: False
 filter_bad_path: ./data/chair_problematic_shapes.txt
 disable_wandb: False
 dataset_dir: ./data
@@ -18,7 +18,7 @@ scheduler: True
 scheduler_step: 200
 best_model_save_path:
 mode: train
-mlps_folder_train: ./mlp_weights/3d_128_chair_multires_4_manifoldplus_slower_no_clipgrad
+mlps_folder_train: ../hyperdiffusion_chairs
 model_resume_path:
 sampling: ddim
 val_fid_calculation_period: 15
@@ -31,15 +31,14 @@ val:
 mlp_config:
   params:
     model_type: mlp_3d
-    out_size: 1
-    hidden_neurons:
-      - 128
-      - 128
-      - 128
-    output_type: occ
-    out_act: sigmoid
-    multires: 4
-    use_leaky_relu: False
+    variant: shared_sparse
+    width: 128
+    frequencies: 4
+    backbone_depth: 1
+    num_parts: 3
+    composition: max
+    agg: null
+    output_type: logits
     move: False
 diff_config:
   params:

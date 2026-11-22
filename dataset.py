@@ -9,7 +9,8 @@ from torch.utils.data import Dataset
 from trimesh.voxel import creation as vox_creation
 
 from augment import random_permute_flat, random_permute_mlp, sorted_permute_mlp
-from hd_utils import generate_mlp_from_weights, get_mlp
+from hd_utils import (generate_mlp_from_weights, get_mlp, parameter_layout,
+                      state_dict_to_weights)
 from siren.dataio import anime_read
 
 
@@ -150,44 +151,48 @@ class WeightDataset(Dataset):
     ):
         self.mlps_folder = mlps_folder
         self.condition = cfg.transformer_config.params.condition
-        files_list = list(os.listdir(mlps_folder))
+        files_list = [entry.name for entry in os.scandir(mlps_folder)
+                      if entry.is_file() and entry.name.endswith(('.pth', '.pt'))]
         blacklist = {}
         if cfg.filter_bad:
             blacklist = set(np.genfromtxt(cfg.filter_bad_path, dtype=str))
         if object_names is None:
-            self.mlp_files = [file for file in list(os.listdir(mlps_folder))]
+            self.mlp_files = files_list
         else:
             self.mlp_files = []
-            for file in list(os.listdir(mlps_folder)):
+            for file in files_list:
                 # Excluding black listed shapes
                 if cfg.filter_bad and file.split("_")[1] in blacklist:
                     continue
                 # Check if file is in corresponding split (train, test, val)
                 # In fact, only train split is important here because we don't use test or val MLP weights
-                if ("_" in file and (file.split("_")[1] in object_names or (
-                        file.split("_")[1] + "_" + file.split("_")[2]) in object_names)) or (file in object_names):
+                stem = os.path.splitext(file)[0]
+                pieces = stem.split("_")
+                candidates = {file, stem}
+                if len(pieces) >= 2:
+                    candidates.add(pieces[1])
+                if len(pieces) >= 3:
+                    candidates.add("_".join(pieces[1:3]))
+                if candidates.intersection(object_names):
                     self.mlp_files.append(file)
         self.transform = None
         self.logger = wandb_logger
         self.model_dims = model_dims
         self.mlp_kwargs = mlp_kwargs
+        self.parameter_layout = parameter_layout(mlp_kwargs)
         if cfg.augment in ["permute", "permute_same", "sort_permute"]:
             self.example_mlp = get_mlp(mlp_kwargs)
         self.cfg = cfg
         if "first_weight_name" in cfg and cfg.first_weight_name is not None:
             self.first_weights = self.get_weights(
-                torch.load(os.path.join(self.mlps_folder, cfg.first_weight_name))
-            ).float()
+                torch.load(os.path.join(self.mlps_folder, cfg.first_weight_name),
+                           map_location="cpu")
+            )[0].float()
         else:
             self.first_weights = torch.tensor([0])
 
     def get_weights(self, state_dict):
-        weights = []
-        shapes = []
-        for weight in state_dict:
-            shapes.append(np.prod(state_dict[weight].shape))
-            weights.append(state_dict[weight].flatten().cpu())
-        weights = torch.hstack(weights)
+        weights = state_dict_to_weights(state_dict, self.parameter_layout)
         prev_weights = weights.clone()
 
         # Some augmentation methods are available althougwe don't use them in the main paper

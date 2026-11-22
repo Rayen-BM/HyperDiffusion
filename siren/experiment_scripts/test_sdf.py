@@ -21,20 +21,22 @@ from siren import sdf_meshing, utils
 class SDFDecoder(torch.nn.Module):
     def __init__(self, model_type, checkpoint_path, mode, cfg):
         super().__init__()
-        # Define the model.
-        if model_type == "mlp_3d":
-            if "mlp_config" in cfg:
-                self.model = MLP3D(**cfg.mlp_config)
-            else:
-                self.model = MLP3D(**cfg)
+        # Local import avoids introducing a module-level import cycle.
+        from hd_utils import get_mlp
+
+        model_cfg = cfg.mlp_config if "mlp_config" in cfg else cfg
+        self.model = get_mlp(model_cfg)
+        self.is_shared_sparse = model_cfg.get("variant") == "shared_sparse"
 
         if checkpoint_path is not None:
             self.model.load_state_dict(torch.load(checkpoint_path))
         self.model.cuda()
 
     def forward(self, coords):
-        model_in = {"coords": coords}
-        return self.model(model_in)["model_out"]
+        if self.is_shared_sparse:
+            logits = self.model(coords)
+            return logits.amax(dim=-1, keepdim=True)
+        return self.model({"coords": coords})["model_out"]
 
 
 def main():

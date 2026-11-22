@@ -1,0 +1,23 @@
+defaults:
+  - train_chair
+  - _self_
+
+mlps_folder_train: ../HD_chairs_top500
+dataset: partnet_chairs_top500
+disable_wandb: true
+tensorboard: true
+log_every_n_steps: 1
+precision: bf16-mixed
+fused_adamw: true
+batch_size: 32
+accumulate_grad_batches: 1
+val_fid_calculation_period: 100
+render_every_n_epochs: 100
+render_resolution: 128
+test_after_training: false
+
+transformer_config:
+  params:
+    n_embd: 768
+    n_layer: 8
+    n_head: 12
