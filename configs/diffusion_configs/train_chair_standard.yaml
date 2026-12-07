@@ -1,0 +1,72 @@
+# Standard training config for the chair attention experiments.
+method: hyper_3d
+seed: 0
+calculate_metric_on_test: true
+dedup: false
+test_sample_mult: 1.1
+filter_bad: false
+filter_bad_path: ./data/chair_problematic_shapes.txt
+disable_wandb: true
+dataset_dir: ../runs/diffusion_mlp_dataset_final/data
+dataset: partnet_chairs_mlp_final
+tensorboard_log_dir: .
+augment: false
+augment_amount: 0
+jitter_augment: false
+normalization_factor: 1
+timesteps: 500
+epochs: 6000
+scheduler: true
+scheduler_step: 200
+best_model_save_path: null
+mode: train
+mlps_folder_train: ../runs/diffusion_mlp_dataset_final/weights
+model_resume_path: null
+sampling: ddim
+val_fid_calculation_period: 100
+lr: 0.0002
+batch_size: 32
+accumulate_grad_batches: 1
+val:
+  num_points: 2048
+  num_samples: 25
+part_evaluation:
+  source_dir: ../../datasets/partnet/data_v0
+  normalization_dir: ../data/chairs_1000_25k_final
+mlp_config:
+  params:
+    model_type: mlp_3d
+    variant: shared_sparse
+    width: 128
+    frequencies: 4
+    backbone_depth: 1
+    num_parts: 3
+    composition: max
+    agg: null
+    output_type: logits
+    move: false
+diff_config:
+  params:
+    model_mean_type: START_X
+    model_var_type: FIXED_LARGE
+    loss_type: MSE
+transformer_config:
+  params:
+    n_embd: 1024
+    n_layer: 8
+    n_head: 16
+    masked_heads: 0
+    masked_heads_allow_shared_keys: false
+    partwise_blocks: 0
+    split_policy: layer_by_layer
+    split_projection_by_branch: true
+    projection_tokens_per_branch: 1
+    use_global_residual: false
+    condition: 'no'
+tensorboard: true
+log_every_n_steps: 1
+precision: bf16-mixed
+fused_adamw: true
+render_every_n_epochs: 100
+render_resolution: 128
+test_after_training: false

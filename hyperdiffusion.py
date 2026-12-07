@@ -1,4 +1,5 @@
 import copy
+import json
 import os
 from io import BytesIO
 from pathlib import Path
@@ -7,17 +8,18 @@ import numpy as np
 import pytorch_lightning as pl
 import torch
 import trimesh
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from pytorch_lightning.loggers import TensorBoardLogger, WandbLogger
 from scipy.spatial.transform import Rotation
 from tensorboard.compat.proto.summary_pb2 import Summary
 from tqdm import tqdm
 
 import wandb
+from chair_geometry import PARTS, extract_chair_surfaces, reference_part_clouds
 from diffusion.gaussian_diffusion import (GaussianDiffusion, LossType,
                                           ModelMeanType, ModelVarType)
 from evaluation_metrics_3d import compute_all_metrics, compute_all_metrics_4d
-from hd_utils import (Config, calculate_fid_3d, generate_mlp_from_weights,
+from hd_utils import (RENDER_SIZE, Config, calculate_fid_3d, generate_mlp_from_weights,
                       render_mesh, render_meshes)
 from siren import sdf_meshing
 from siren.dataio import anime_read
@@ -33,6 +35,15 @@ class HyperDiffusion(pl.LightningModule):
         self.cfg = cfg
         self.method = method
         self.mlp_kwargs = mlp_kwargs
+        self.part_evaluation = cfg.get("part_evaluation")
+        self.part_reference_cache = {}
+        if self.part_evaluation is not None:
+            if (method != "hyper_3d" or mlp_kwargs.get("variant") != "shared_sparse"
+                    or mlp_kwargs.get("move") or mlp_kwargs.get("num_parts") != len(PARTS)):
+                raise ValueError("Part evaluation requires static three-part shared_sparse chair fields")
+            for path in (self.part_evaluation.source_dir, self.part_evaluation.normalization_dir):
+                if not Path(path).is_dir():
+                    raise FileNotFoundError(f"Part evaluation reference directory does not exist: {path}")
         self.val_dt = val_dt
         self.train_dt = train_dt
         self.test_dt = test_dt
@@ -117,7 +128,7 @@ class HyperDiffusion(pl.LightningModule):
                         Summary(value=[Summary.Value(tag=tag, image=image)]), step
                     )
             elif isinstance(logger, WandbLogger) and not self.cfg.get("disable_wandb", False):
-                key = tag.rsplit("/", 1)[-1]
+                key = tag if "/parts/" in tag else tag.rsplit("/", 1)[-1]
                 if kind == "images":
                     logger.log_image(key, list(data), step=step)
                 elif kind == "points":
@@ -253,16 +264,21 @@ class HyperDiffusion(pl.LightningModule):
                         self.log_preview(f"train/generated_renders_{i}", out_imgs, "video")
                 else:
                     resolution = self.cfg.get("render_resolution", 512)
-                    meshes, sdfs = self.generate_meshes(x_0s, None, res=resolution)
+                    if self.part_evaluation is not None:
+                        chairs = [self.generate_chair_surfaces(weights, resolution) for weights in x_0s]
+                        self.log_part_renders("train", chairs)
+                        meshes = [chair["whole"] for chair in chairs]
+                    else:
+                        meshes, sdfs = self.generate_meshes(x_0s, None, res=resolution)
+                        print(
+                            "sdfs.stats",
+                            sdfs.min().item(),
+                            sdfs.max().item(),
+                            sdfs.mean().item(),
+                            sdfs.std().item(),
+                        )
                     for mesh in meshes:
                         mesh.vertices *= 2
-                    print(
-                        "sdfs.stats",
-                        sdfs.min().item(),
-                        sdfs.max().item(),
-                        sdfs.mean().item(),
-                        sdfs.std().item(),
-                    )
                     out_imgs = render_meshes([mesh for mesh in meshes if len(mesh.faces)])
                     self.log_preview("train/generated_renders", out_imgs)
         # Handle Voxel baseline sample generation
@@ -302,6 +318,42 @@ class HyperDiffusion(pl.LightningModule):
                         img, _ = render_mesh(vox_grid_mesh)
                         imgs.append(img)
                     self.log_preview("train/generated_renders", imgs)
+
+    def generate_chair_surfaces(self, weights, resolution):
+        mlp = generate_mlp_from_weights(weights, self.mlp_kwargs).to(self.device).eval()
+        return extract_chair_surfaces(mlp, resolution, self.device)
+
+    def log_part_renders(self, split, chairs):
+        if not self.trainer.is_global_zero:
+            return
+        empty = Image.new("RGB", (RENDER_SIZE, RENDER_SIZE), "white")
+        ImageDraw.Draw(empty).text(
+            (RENDER_SIZE / 2, RENDER_SIZE / 2), "No surface", anchor="mm",
+            font=ImageFont.load_default(size=30), fill="black",
+        )
+        empty = np.asarray(empty)
+        for part in PARTS:
+            images = []
+            for chair in chairs:
+                mesh = chair[part]
+                if not len(mesh.faces):
+                    images.append(empty)
+                    continue
+                mesh = mesh.copy()
+                mesh.vertices *= 2
+                image, _ = render_mesh(mesh)
+                images.append(image)
+            self.log_preview(f"{split}/parts/{part}/generated_renders", images)
+
+    def score_point_clouds(self, generated, reference):
+        # FP32 preserves small distances in PointNet's neighborhood search and in Chamfer.
+        with torch.autocast(device_type=self.device.type, enabled=False):
+            generated = generated.to(device=self.device, dtype=torch.float32)
+            reference = reference.to(device=self.device, dtype=torch.float32)
+            fid = calculate_fid_3d(generated, reference, self.logger)
+            metrics = compute_all_metrics(generated, reference, 16, self.logger)
+        metrics["fid"] = fid.item()
+        return metrics
 
     def generate_meshes(self, x_0s, folder_name="meshes", info="0", res=64, level=0):
         x_0s = x_0s.view(len(x_0s), -1)
@@ -503,11 +555,12 @@ class HyperDiffusion(pl.LightningModule):
             Config.config["dataset"] + f"_{self.cfg.val.num_points}_pc",
         )
         test_object_names = np.genfromtxt(
-            os.path.join(dataset_path, f"{split_type}_split.lst"), dtype="str"
+            os.path.join(dataset_path, f"{split_type}_split.lst"), dtype="str", ndmin=1,
         )
         print("test_object_names.length", len(test_object_names))
 
-        orig_meshes_dir = f"orig_meshes/run_{wandb.run.name}"
+        geometry_dir = self.cfg.get("geometry_output_dir") if split_type == "test" else None
+        orig_meshes_dir = geometry_dir or f"orig_meshes/run_{wandb.run.name}"
         os.makedirs(orig_meshes_dir, exist_ok=True)
 
         # During validation, only use some of the val and train shapes for speed
@@ -519,17 +572,26 @@ class HyperDiffusion(pl.LightningModule):
 
         # First process ground truth shapes
         pcs = []
+        part_references = {part: [] for part in PARTS} if self.part_evaluation is not None else {}
         for obj_name in test_object_names:
             pc = np.load(os.path.join(dataset_path, obj_name + ".npy"))
             pc = pc[:, :3]
 
             pc = torch.tensor(pc).float()
+            shift, scale = 0, 1
             if split_type == "test":
-                pc = pc.float()
                 shift = pc.mean(dim=0).reshape(1, 3)
                 scale = pc.flatten().std().reshape(1, 1)
                 pc = (pc - shift) / scale
             pcs.append(pc)
+            if part_references:
+                if obj_name not in self.part_reference_cache:
+                    self.part_reference_cache[obj_name] = reference_part_clouds(
+                        obj_name, self.part_evaluation.source_dir,
+                        self.part_evaluation.normalization_dir, n_points,
+                    )
+                for part, cloud in self.part_reference_cache[obj_name].items():
+                    part_references[part].append((cloud - shift) / scale)
         r = Rotation.from_euler("x", 90, degrees=True)
         self.log_preview(f"samples/{split_type}/3d_gt", r.apply(np.array(pcs[0])), "points")
         ref_pcs = torch.stack(pcs)
@@ -584,13 +646,22 @@ class HyperDiffusion(pl.LightningModule):
 
         print("Running marching cubes")
         sample_batch = []
+        part_samples = {part: [] for part in part_references}
+        part_empty_counts = dict.fromkeys(part_references, 0)
+        preview_chairs = []
         shared_sparse = self.mlp_kwargs.get("variant") == "shared_sparse"
-        for x_0s in tqdm(sample_x_0s):
-            if "hyper" in self.cfg.method:
+        resolution = 356 if split_type == "test" else 256
+        surface_seed = self.cfg.get("seed")
+        empty_count = 0
+        for sample_index, x_0s in enumerate(tqdm(sample_x_0s)):
+            if part_samples:
+                chair = self.generate_chair_surfaces(x_0s / self.cfg.normalization_factor, resolution)
+                mesh = chair["whole"]
+            elif "hyper" in self.cfg.method:
                 mesh, _ = self.generate_meshes(
                     x_0s.unsqueeze(0) / self.cfg.normalization_factor,
                     None,
-                    res=356 if split_type == "test" else 256,
+                    res=resolution,
                     level=1.386 if split_type == "test" and not shared_sparse else 0,
                 )
                 mesh = mesh[0]
@@ -608,8 +679,10 @@ class HyperDiffusion(pl.LightningModule):
                 else:
                     vox_mesh = vox_grid.as_boxes()
                 mesh = vox_mesh
+            seed = surface_seed + sample_index if surface_seed is not None else None
+            shift, scale = 0, 1
             if len(mesh.vertices) > 0:
-                pc = torch.tensor(mesh.sample(n_points))
+                pc = torch.tensor(mesh.sample(n_points, seed=seed))
                 if "hyper" in self.cfg.method and not self.mlp_kwargs.move and not shared_sparse:
                     pc = pc * 2
                 pc = pc.float()
@@ -620,10 +693,24 @@ class HyperDiffusion(pl.LightningModule):
                     pc = (pc - shift) / scale
             else:
                 print("Empty mesh")
+                if len(sample_batch) < len(ref_pcs):
+                    empty_count += 1
                 if split_type in ["val", "train"] or shared_sparse:
                     pc = torch.zeros_like(ref_pcs[0])
                 else:
                     continue
+            if part_samples and len(sample_batch) < len(ref_pcs):
+                for index, (part, clouds) in enumerate(part_samples.items()):
+                    part_mesh = chair[part]
+                    if len(part_mesh.faces):
+                        part_seed = seed + (index + 1) * len(sample_x_0s) if seed is not None else None
+                        cloud = torch.as_tensor(part_mesh.sample(n_points, seed=part_seed), dtype=torch.float32)
+                        clouds.append((cloud - shift) / scale)
+                    else:
+                        part_empty_counts[part] += 1
+                        clouds.append(torch.zeros_like(ref_pcs[0]))
+                if geometry_dir and len(preview_chairs) < 4:
+                    preview_chairs.append(chair)
             sample_batch.append(pc)
         print("Marching cubes completed")
 
@@ -637,13 +724,25 @@ class HyperDiffusion(pl.LightningModule):
         self.log_preview(f"samples/{split_type}/3d_gen", r.apply(np.array(sample_pcs[0])), "points")
         print("Starting metric computation for", split_type)
 
-        # FP32 preserves small distances in PointNet's neighborhood search and in Chamfer.
-        with torch.autocast(device_type=self.device.type, enabled=False):
-            generated = sample_pcs.to(device=self.device, dtype=torch.float32)
-            reference = ref_pcs.to(device=self.device, dtype=torch.float32)
-            fid = calculate_fid_3d(generated, reference, self.logger)
-            metrics = compute_all_metrics(generated, reference, 16, self.logger)
-        metrics["fid"] = fid.item()
+        metrics = self.score_point_clouds(sample_pcs, ref_pcs)
+        for part, clouds in part_samples.items():
+            generated = torch.stack(clouds)
+            reference = torch.stack(part_references[part])
+            self.log_preview(f"samples/{split_type}/parts/{part}/3d_gt", r.apply(reference[0].numpy()), "points")
+            self.log_preview(f"samples/{split_type}/parts/{part}/3d_gen", r.apply(generated[0].numpy()), "points")
+            part_metrics = self.score_point_clouds(generated, reference)
+            part_metrics["empty_rate"] = part_empty_counts[part] / len(clouds)
+            metrics.update({f"parts/{part}/{name}": value for name, value in part_metrics.items()})
+        if geometry_dir:
+            metrics["empty_chairs"] = empty_count
+            metrics["evaluated_chairs"] = len(ref_pcs)
+            metrics.update({f"parts/{part}/empty_count": count for part, count in part_empty_counts.items()})
+        if preview_chairs and self.trainer.is_global_zero:
+            self.log_part_renders(split_type, preview_chairs)
+            whole_meshes = [chair["whole"] for chair in preview_chairs if len(chair["whole"].faces)]
+            for mesh in whole_meshes:
+                mesh.vertices *= 2
+            self.log_preview("test/generated_renders", render_meshes(whole_meshes))
 
         print("Completed metric computation for", split_type)
 
@@ -660,6 +759,11 @@ class HyperDiffusion(pl.LightningModule):
             print("test", metrics)
             for metric_name in metrics:
                 self.log("test/" + metric_name, metrics[metric_name])
+            if geometry_dir := self.cfg.get("geometry_output_dir"):
+                if self.trainer.is_global_zero:
+                    report = {name: float(value) for name, value in metrics.items()}
+                    (Path(geometry_dir) / "metrics.json").write_text(json.dumps(report, indent=2) + "\n")
+                return
 
         # If it's baseline voxel diffusion, then output some shapes and exit
         if self.method == "raw_3d":
@@ -770,6 +874,7 @@ class HyperDiffusion(pl.LightningModule):
             # Handle 3D generation
             else:
                 out_imgs = []
+                preview_chairs = []
                 output_dir = Path("gen_meshes") / wandb.run.name
                 output_dir.mkdir(parents=True)
                 shared_sparse = self.mlp_kwargs.get("variant") == "shared_sparse"
@@ -785,8 +890,18 @@ class HyperDiffusion(pl.LightningModule):
                             stem.with_suffix(".pth"),
                         )
                     resolution = self.cfg.get("render_resolution", 700)
-                    mesh, _ = self.generate_meshes(x_0.unsqueeze(0), None, res=resolution)
-                    mesh = mesh[0]
+                    if self.part_evaluation is not None:
+                        chair = self.generate_chair_surfaces(x_0, resolution)
+                        preview_chairs.append({part: chair[part] for part in PARTS})
+                        for part in PARTS:
+                            if len(chair[part].faces):
+                                part_mesh = chair[part].copy()
+                                part_mesh.vertices *= 2
+                                part_mesh.export(stem.with_name(f"{stem.name}_{part}.obj"))
+                        mesh = chair["whole"]
+                    else:
+                        mesh, _ = self.generate_meshes(x_0.unsqueeze(0), None, res=resolution)
+                        mesh = mesh[0]
                     if len(mesh.vertices) == 0:
                         continue
                     mesh.vertices *= 2
@@ -808,3 +923,5 @@ class HyperDiffusion(pl.LightningModule):
 
             self.log_preview("test/generated_renders", out_imgs)
             self.log_preview("test/generated_renders_pc", out_pc_imgs)
+            if not self.cfg.mlp_config.params.move and preview_chairs:
+                self.log_part_renders("test", preview_chairs)

@@ -151,8 +151,8 @@ class WeightDataset(Dataset):
     ):
         self.mlps_folder = mlps_folder
         self.condition = cfg.transformer_config.params.condition
-        files_list = [entry.name for entry in os.scandir(mlps_folder)
-                      if entry.is_file() and entry.name.endswith(('.pth', '.pt'))]
+        files_list = sorted(entry.name for entry in os.scandir(mlps_folder)
+                            if entry.is_file() and entry.name.endswith(('.pth', '.pt')))
         blacklist = {}
         if cfg.filter_bad:
             blacklist = set(np.genfromtxt(cfg.filter_bad_path, dtype=str))

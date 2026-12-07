@@ -34,6 +34,8 @@ sys.path.append("siren")
 )
 def main(cfg: DictConfig):
     Config.config = config = cfg
+    if cfg.get("seed") is not None:
+        pl.seed_everything(cfg.seed, workers=True)
     method = Config.get("method")
     mlp_kwargs = None
 
@@ -74,13 +76,8 @@ def main(cfg: DictConfig):
     # Initialize Transformer for HyperDiffusion
     if "hyper" in method:
         mlp = get_mlp(mlp_kwargs)
-        layers = []
-        layer_names = []
-        for name, parameter in mlp.named_parameters():
-            layers.append(parameter.numel())
-            layer_names.append(name)
-        model = Transformer(
-            layers, layer_names, **Config.config["transformer_config"]["params"]
+        model = Transformer.from_mlp(
+            mlp, **Config.config["transformer_config"]["params"]
         ).cuda()
     # Initialize UNet for Voxel baseline
     else:
@@ -260,7 +257,7 @@ def main(cfg: DictConfig):
     )
 
     lr_monitor = pl.callbacks.LearningRateMonitor(logging_interval="epoch")
-    gpu_count = torch.cuda.device_count()
+    gpu_count = cfg.get("devices", torch.cuda.device_count())
     trainer = pl.Trainer(
         accelerator="gpu",
         devices=gpu_count,
@@ -288,6 +285,8 @@ def main(cfg: DictConfig):
 
     # best_model_save_path is the path to saved best model
     if Config.get("mode") == "test" or cfg.get("test_after_training", True):
+        if cfg.get("seed") is not None:
+            pl.seed_everything(cfg.seed, workers=True)
         trainer.test(
             diffuser,
             test_dl,

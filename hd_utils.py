@@ -15,6 +15,8 @@ from Pointnet_Pointnet2_pytorch.log.classification.pointnet2_ssg_wo_normals impo
 from src.models import OccupancyField
 from torchmetrics_fid import FrechetInceptionDistance
 
+RENDER_SIZE = 800
+
 def calculate_fid_3d(
     sample_pcs,
     ref_pcs,
@@ -169,7 +171,7 @@ def render_mesh(obj):
     scene.add(camera, pose=camera_pose)
     light = pyrender.DirectionalLight(color=[1, 1, 1], intensity=1e3)
     scene.add(light, pose=camera_pose)
-    r = pyrender.OffscreenRenderer(800, 800)
+    r = pyrender.OffscreenRenderer(RENDER_SIZE, RENDER_SIZE)
     color, depth = r.render(scene)
     r.delete()
     return color, depth

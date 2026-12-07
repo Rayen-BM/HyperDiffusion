@@ -1,7 +1,8 @@
 """
-This file contains the G.pt model and its building blocks (minGPT without masking, etc.).
+This file contains the G.pt model and its building blocks.
 """
 import math
+import re
 from copy import deepcopy
 
 import numpy as np
@@ -20,9 +21,10 @@ class SelfAttention(nn.Module):
     explicit implementation here to show that there is nothing too scary here.
     """
 
-    def __init__(self, n_embd, n_head, attn_pdrop=0.0, resid_pdrop=0.0):
+    def __init__(self, n_embd, n_head, attn_pdrop=0.0, resid_pdrop=0.0, *, attention_mask=None):
         super().__init__()
         assert n_embd % n_head == 0
+        self.register_buffer("attention_mask", attention_mask, persistent=False)
         # key, query, value projections for all heads
         self.key = nn.Linear(n_embd, n_embd)
         self.query = nn.Linear(n_embd, n_embd)
@@ -51,6 +53,8 @@ class SelfAttention(nn.Module):
 
         # self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
         att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+        if self.attention_mask is not None:
+            att = att.masked_fill(self.attention_mask, float("-inf"))
         att = F.softmax(att, dim=-1)
         att = self.attn_drop(att)
         y = att @ v  # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
@@ -66,11 +70,13 @@ class SelfAttention(nn.Module):
 class Block(nn.Module):
     """an unassuming Transformer block"""
 
-    def __init__(self, n_embd, n_head, attn_pdrop=0.0, resid_pdrop=0.0):
+    def __init__(self, n_embd, n_head, attn_pdrop=0.0, resid_pdrop=0.0, *, attention_mask=None):
         super().__init__()
         self.ln1 = nn.LayerNorm(n_embd)
         self.ln2 = nn.LayerNorm(n_embd)
-        self.attn = SelfAttention(n_embd, n_head, attn_pdrop, resid_pdrop)
+        self.attn = SelfAttention(
+            n_embd, n_head, attn_pdrop, resid_pdrop, attention_mask=attention_mask
+        )
         self.mlp = nn.Sequential(
             nn.Linear(n_embd, 4 * n_embd),
             nn.GELU(),
@@ -87,7 +93,7 @@ class Block(nn.Module):
 class GPT(nn.Module):
     """
     Modified from: https://github.com/karpathy/minGPT
-    A version of minGPT without masking (we use diffusion instead).
+    A non-causal version of minGPT for diffusion.
     """
 
     def __init__(
@@ -105,9 +111,20 @@ class GPT(nn.Module):
         embd_pdrop=0.0,
         chunk_size=None,
         split_policy="chunk",
+        masked_heads=0,
+        masked_heads_allow_shared_keys=False,
+        partwise_blocks=0,
     ):
         # parameter_sizes is a list of integers indicating how many parameters are in each layer
         super().__init__()
+        if type(masked_heads) is not int or not 0 <= masked_heads <= n_head:
+            raise ValueError(f"masked_heads must be an integer from 0 to n_head ({n_head})")
+        if type(partwise_blocks) is not int or not 0 <= partwise_blocks <= n_layer:
+            raise ValueError(f"partwise_blocks must be an integer from 0 to n_layer ({n_layer})")
+        if partwise_blocks and masked_heads:
+            raise ValueError("partwise_blocks and masked_heads cannot both be positive")
+        if (partwise_blocks or masked_heads) and split_policy != "layer_by_layer":
+            raise ValueError("Part-wise attention requires layer_by_layer tokenization")
 
         # Determine how many parameters are placed into each individual Transformer token:
         self.input_splits = self.build_splits(
@@ -128,8 +145,26 @@ class GPT(nn.Module):
         self.pos_emb = nn.Parameter(torch.zeros(1, block_size, n_embd))
         self.drop = nn.Dropout(embd_pdrop)
         # transformer
+        attention_mask = None
+        masked_block_count = partwise_blocks
+        if partwise_blocks:
+            attention_mask = self.build_attention_mask(
+                input_parameter_names, n_head, n_head, allow_shared_keys=True,
+            )
+        elif masked_heads:
+            attention_mask = self.build_attention_mask(
+                input_parameter_names, n_head, masked_heads,
+                allow_shared_keys=masked_heads_allow_shared_keys,
+            )
+            masked_block_count = n_layer
         self.blocks = nn.Sequential(
-            *[Block(n_embd, n_head, attn_pdrop, resid_pdrop) for _ in range(n_layer)]
+            *[
+                Block(
+                    n_embd, n_head, attn_pdrop, resid_pdrop,
+                    attention_mask=attention_mask if index < masked_block_count else None,
+                )
+                for index in range(n_layer)
+            ]
         )
 
         self.block_size = block_size
@@ -150,6 +185,24 @@ class GPT(nn.Module):
         self.apply(self._init_weights)
 
         print(f"number of parameters: {sum(p.numel() for p in self.parameters()):,}")
+
+    @staticmethod
+    def build_attention_mask(input_parameter_names, n_head, masked_heads, *, allow_shared_keys=False):
+        part_ids = []
+        for name in input_parameter_names:
+            match = re.match(r"(?:branches\.|backbone\.0\.branch_)([0-9]+)\.", name)
+            part_ids.append(int(match.group(1)) if match else -1)
+        if all(part_id == -1 for part_id in part_ids):
+            raise ValueError("Part-wise attention requires part-specific parameter tokens")
+
+        # Build on CPU so checkpoint loading can construct the model on meta.
+        parts = torch.tensor(part_ids, device="cpu")
+        query_parts, key_parts = parts[:, None], parts[None, :]
+        blocked = (query_parts >= 0) & (query_parts != key_parts)
+        if allow_shared_keys:
+            blocked &= key_parts >= 0
+        local_heads = torch.arange(n_head, device="cpu") >= n_head - masked_heads
+        return local_heads[:, None, None] & blocked
 
     @staticmethod
     def build_encoder(n_embd, encoder_depth, input_splits):
@@ -395,6 +448,21 @@ class Transformer(nn.Module):
     The G.pt model.
     """
 
+    @classmethod
+    def from_mlp(cls, mlp, *, split_projection_by_branch=False, **kwargs):
+        names, parameters = zip(*mlp.named_parameters())
+        part_widths = None
+        if split_projection_by_branch:
+            if getattr(mlp, "variant", None) != "shared_sparse" or mlp.backbone_depth != 1:
+                raise ValueError("Branch projection tokens require a one-layer shared_sparse backbone")
+            part_widths = mlp.part_widths
+        return cls(
+            [parameter.numel() for parameter in parameters],
+            list(names),
+            projection_part_widths=part_widths,
+            **kwargs,
+        )
+
     def __init__(
         self,
         parameter_sizes,  # A list of integers indicating the total number of parameters in each layer
@@ -406,6 +474,8 @@ class Transformer(nn.Module):
         use_global_residual=False,
         condition="no",
         condition_n_points=0,
+        projection_part_widths=None,
+        projection_tokens_per_branch=2,
         **gpt_kwargs,  # Arguments for the Transformer model (depth, heads, etc.)
     ):
         super().__init__()
@@ -416,6 +486,14 @@ class Transformer(nn.Module):
         self.condition = condition
         self.condition_n_points = condition_n_points
         self.use_global_residual = use_global_residual
+        self.register_buffer("projection_token_order", None, persistent=False)
+        self.register_buffer("projection_parameter_order", None, persistent=False)
+        if projection_part_widths is not None:
+            if gpt_kwargs.get("split_policy") != "layer_by_layer":
+                raise ValueError("Branch projection tokens require layer_by_layer tokenization")
+            parameter_sizes, parameter_names = self._split_projection(
+                parameter_sizes, parameter_names, projection_part_widths, projection_tokens_per_branch
+            )
         (
             input_parameter_sizes,
             output_parameter_sizes,
@@ -434,6 +512,37 @@ class Transformer(nn.Module):
         if self.use_global_residual:
             for out_proj in self.decoder.output_parameter_projections:
                 out_proj[-1].weight.data.zero_()
+
+    def _split_projection(self, parameter_sizes, parameter_names, part_widths, tokens_per_branch):
+        if tuple(parameter_names[:2]) != ("backbone.0.weight", "backbone.0.bias"):
+            raise ValueError("Expected the first projection weight and bias at the start of the parameter vector")
+        if type(tokens_per_branch) is not int or not 1 <= tokens_per_branch <= min(part_widths):
+            raise ValueError("Projection tokens per branch must be between one and the smallest branch width")
+
+        weight_size, rows = parameter_sizes[:2]
+        columns, remainder = divmod(weight_size, rows)
+        if rows != sum(part_widths) or remainder:
+            raise ValueError("Projection shape does not match the branch widths")
+
+        # Keep each row together with its bias. The external vector stores all
+        # matrix weights first, then all biases, followed by the head parameters.
+        indices = torch.arange(sum(parameter_sizes), device="cpu")
+        weight_order = indices[:weight_size].reshape(rows, columns)
+        bias_order = indices[weight_size:weight_size + rows].unsqueeze(1)
+        self.projection_token_order = torch.cat((
+            torch.cat((weight_order, bias_order), dim=1).flatten(),
+            indices[weight_size + rows:],
+        ))
+        self.projection_parameter_order = self.projection_token_order.argsort()
+
+        sizes = []
+        names = []
+        for branch, width in enumerate(part_widths):
+            rows_per_token, remainder = divmod(width, tokens_per_branch)
+            for token in range(tokens_per_branch):
+                sizes.append((rows_per_token + (token < remainder)) * (columns + 1))
+                names.append(f"backbone.0.branch_{branch}.token_{token}")
+        return sizes + list(parameter_sizes[2:]), names + list(parameter_names[2:])
 
     @staticmethod
     def get_scalar_token_size(num_frequencies):
@@ -509,15 +618,19 @@ class Transformer(nn.Module):
         ----------------------------------------------
         """
         t_embedding = self.scalar_embedder(t)
-        # loss_embedding = self.embed_loss(loss_target, loss_prev)
+        parameter_vectors = [x]
         if self.use_global_residual:
             x_prev = x_prev.unsqueeze(0).repeat((len(x), 1))
             assert x.shape == x_prev.shape
-            inp = [x, x_prev, t_embedding]
-        else:
-            inp = [x, t_embedding]
-        inp = torch.cat(inp, 1)
-        output = self.decoder(inp)
+            parameter_vectors.append(x_prev)
+        if self.projection_token_order is not None:
+            parameter_vectors = [
+                weights.index_select(1, self.projection_token_order)
+                for weights in parameter_vectors
+            ]
+        output = self.decoder(torch.cat([*parameter_vectors, t_embedding], 1))
+        if self.projection_parameter_order is not None:
+            output = output.index_select(1, self.projection_parameter_order)
         # TODO: Global residual connection:
         if self.use_global_residual:
             output = output + x_prev
